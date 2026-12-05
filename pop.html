@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Integrate-and-fire neuron: the leaking fountain</title>
+<style>
+  :root {
+    --bg: #ffffff; --fg: #1f1f1e; --muted: #6b6a66; --line: #c9c7c0;
+    --water: #378ADD; --input: #378ADD; --spike: #D85A30;
+    --trace: #7F77DD; --flash: #BA7517;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #1f1f1e; --fg: #f0efe9; --muted: #a8a69e; --line: #55544f; }
+  }
+  body { margin: 0; padding: 24px; background: var(--bg); color: var(--fg);
+         font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 720px; margin: 0 auto; }
+  h1 { font-size: 20px; font-weight: 500; margin: 0 0 4px; }
+  p.sub { color: var(--muted); font-size: 14px; margin: 0 0 16px; }
+  svg { width: 100%; height: auto; display: block; }
+  .small { font-size: 12px; fill: var(--muted); }
+  .label { font-size: 14px; font-weight: 500; fill: var(--fg); }
+  .controls { display: grid; grid-template-columns: 210px minmax(0, 1fr) 70px;
+              gap: 10px 12px; align-items: center; font-size: 14px; margin-top: 8px; }
+  .controls span { text-align: right; color: var(--muted); }
+  .buttons { display: flex; gap: 8px; margin-top: 14px; flex-wrap: wrap; }
+  button { font: inherit; font-size: 14px; padding: 6px 12px; border-radius: 8px;
+           border: 1px solid var(--line); background: transparent; color: var(--fg); cursor: pointer; }
+  button:hover { background: var(--line); }
+</style>
+</head>
+<body>
+<main>
+  <h1>Integrate-and-fire neuron: the leaking fountain</h1>
+  <p class="sub">Each blue tick is an incoming signal. The level leaks away on its own. Orange ticks are output spikes.</p>
+
+  <!-- ===================== THE PICTURE (static parts) ===================== -->
+  <svg viewBox="0 0 680 340" role="img" aria-label="Integrate-and-fire neuron as a leaking bamboo fountain">
+    <!-- Left: the tube. The water rectangle is resized by the script. -->
+    <rect id="water" x="61" y="260" width="78" height="0" fill="var(--water)" opacity="0.55"/>
+    <path id="tube" d="M60 60 V260 H140 V60" fill="none" stroke="var(--fg)" stroke-width="2" stroke-linejoin="round"/>
+    <line x1="40" y1="60" x2="160" y2="60" stroke="var(--muted)" stroke-width="0.8" stroke-dasharray="5 4"/>
+    <text class="small" x="100" y="48" text-anchor="middle">tips over here</text>
+    <line x1="142" y1="248" x2="168" y2="262" stroke="var(--water)" stroke-width="3" stroke-linecap="round" opacity="0.8"/>
+    <text class="small" x="172" y="266">leak</text>
+    <text class="label" id="count" x="100" y="290" text-anchor="middle">fired 0 times</text>
+    <text class="small" id="ratio" x="100" y="310" text-anchor="middle"></text>
+
+    <!-- Right: three rows that share one time axis. -->
+    <text class="small" x="224" y="32">water level (the neuron's voltage)</text>
+    <line x1="220" y1="150" x2="650" y2="150" stroke="var(--line)" stroke-width="0.5"/>
+    <line x1="220" y1="50" x2="650" y2="50" stroke="var(--muted)" stroke-width="0.8" stroke-dasharray="5 4"/>
+    <text class="small" x="650" y="42" text-anchor="end">threshold</text>
+    <polyline id="trace" fill="none" stroke="var(--trace)" stroke-width="2" stroke-linejoin="round"/>
+
+    <text class="small" x="224" y="176">incoming signals</text>
+    <line x1="220" y1="215" x2="650" y2="215" stroke="var(--line)" stroke-width="0.5"/>
+    <g id="inputTicks" stroke="var(--input)" stroke-width="2"></g>
+
+    <text class="small" x="224" y="236">output spikes</text>
+    <line x1="220" y1="290" x2="650" y2="290" stroke="var(--line)" stroke-width="0.5"/>
+    <g id="spikeTicks" stroke="var(--spike)" stroke-width="3"></g>
+
+    <text class="small" x="650" y="312" text-anchor="end">time, most recent on the right</text>
+  </svg>
+
+  <!-- ===================== THE CONTROLS ===================== -->
+  <div class="controls">
+    <label for="rate">Signals arriving per second</label>
+    <input type="range" id="rate" min="20" max="400" step="10" value="150">
+    <span id="rateText"></span>
+
+    <label for="tau">Memory (leak time constant)</label>
+    <input type="range" id="tau" min="2" max="80" step="1" value="20">
+    <span id="tauText"></span>
+  </div>
+  <div class="buttons">
+    <button data-rate="60"  data-tau="20">Quiet input</button>
+    <button data-rate="150" data-tau="20">Busy input</button>
+    <button data-rate="300" data-tau="20">Very busy input</button>
+    <button data-rate="150" data-tau="4">Short memory</button>
+    <button data-rate="150" data-tau="80">Long memory</button>
+  </div>
+</main>
+
+<script>
+"use strict";
+
+/* =====================================================================
+   THE MATHS, IN SHORT
+   ---------------------------------------------------------------------
+   Continuous model (leaky integrate-and-fire):
+       tau * du/dt = -(u - u_rest) + R * I(t)
+   Normalise the voltage so that rest = 0 and threshold = 1:
+       L = (u - u_rest) / (threshold - u_rest)
+   Then, between incoming signals (no input), the equation is
+       tau * dL/dt = -L        ->   L(t + dt) = L(t) * exp(-dt / tau)
+   which is the exact solution A * exp(-t/tau) you derived by hand.
+
+   One brief input delivers a charge q and kicks the voltage by q / C
+   (Section 1.3.1: the membrane is a capacitor). In normalised units
+   this is a fixed jump KICK, so  L -> L + KICK.
+
+   Arrival times are random. In each 1 ms tick a signal arrives with
+   probability  rateHz / 1000  (valid while that number is much less than 1).
+
+   Fire rule:  if L >= 1  ->  record a spike and reset L to 0.
+
+   Average level (ignoring the threshold):
+       d<L>/dt = -<L>/tau + KICK * r        (r = arrivals per ms)
+       steady state:  <L> = KICK * r * tau
+   If KICK * r * tau > 1 the neuron fires regularly; if it is below 1
+   it fires only when random clusters of signals push it over.
+   ===================================================================== */
+
+/* ---------- 1. PARAMETERS ---------- */
+const KICK = 0.5;            // level added by one signal (threshold is 1)
+const WINDOW_MS = 200;        // how much history the plots show
+const SIM_MS_PER_SECOND = 80; // simulation speed: simulated ms per real second
+let rateHz = 150;             // slider: signals arriving per second
+let tauMs = 20;               // slider: memory (leak time constant)
+
+/* ---------- 2. STATE ---------- */
+let now = 0;                  // simulated time in ms
+let level = -0.2;                // the one state variable: 0 = rest, 1 = threshold
+let flash = 0;                // seconds left for the "just fired" highlight
+let signalsSoFar = 0;
+let spikesSoFar = 0;
+const trace = [];             // [time, level] pairs for the voltage plot
+const signalTimes = [];       // times of incoming signals still in the window
+const spikeTimes = [];        // times of output spikes still in the window
+
+/* ---------- 3. THE MODEL: ONE 1 ms TICK ---------- */
+function tick() {
+  // (a) Leak: exact decay over 1 ms.
+  level *= Math.exp(-1 / tauMs);
+  now += 1;
+
+  // (b) Integrate: with probability rate/1000, a signal arrives and adds KICK.
+  if (Math.random() < rateHz / 1000) {
+    level += KICK;
+    signalTimes.push(now);
+    signalsSoFar += 1;
+  }
+
+  // (c) Fire and reset.
+  if (level >= 1) {
+    trace.push([now, 1]);     // draw the climb up to the threshold...
+    trace.push([now, 0]);     // ...and the drop back to rest
+    spikeTimes.push(now);
+    spikesSoFar += 1;
+    level = 0;
+    flash = 0.25;
+  } else {
+    trace.push([now, level]);
+  }
+}
+
+/* ---------- 4. DRAWING ---------- 
+The mental picture is a bamboo water fountain, the kind that tips over every few seconds with a clack.
+
+Water dripping in = signals arriving from other neurons.
+The bamboo tube filling up = the neuron’s voltage rising as it adds those signals together. This is the integrate part.
+A small hole in the tube = the leak, so the water level slowly drains away.
+The tube tipping over when full = the neuron firing. This is the fire part.
+The tube swinging back empty = the reset, after which it starts filling again.
+
+Here it is running. Each blue tick is one incoming signal, 
+which adds a little water. The level also leaks away on its own.
+Each orange tick is the neuron firing:
+
+
+What to try
+Quiet input. Drips are far apart, the leak keeps winning, and the tube almost never tips.
+Busy input. Drips come in clusters, the level climbs, and the tube tips from time to time.
+Very busy input. It tips regularly, again and again.
+Short memory, then long memory. With a short memory the water drains before drips can add up, so it barely fires. With a long memory, even a modest input fills it.
+What the picture tells you about neurons
+A neuron adds up many small inputs. One drip never does anything. It takes several arriving close together, and in a real neuron each one is a tiny signal from another cell.
+Timing matters because memory fades. Five drips inside a few milliseconds can fire it, and the same five spread over a second cannot. This is the leak, and it makes neurons sensitive to when inputs arrive, not only how many.
+The threshold makes a decision. The level is smooth and graded, but the output is all-or-nothing: tipped or not tipped. Many inputs are compressed into one clear signal.
+More input means more frequent firing. The input rate becomes the output rate, which is one of the ways neurons carry information.
+After firing, it starts fresh. The reset means each spike begins a new count, which also limits how fast a neuron can fire.
+Firing is a bit random. The inputs arrive at random times, so even with a steady average rate, the spike times vary. Neurons are noisy.
+How the picture connects to the equation
+In the fountain	In the model
+Water level	The voltage u(t)
+Each drip	A small input current, the I(t) term
+The hole	The leak, −(u − u_rest)/τ
+The rim	The threshold ϑ
+Tipping and emptying	Fire and reset
+
+The equation τ·du/dt = −(u − u_rest) + R·I(t) is the water level rule:
+ the push from the drips, minus the leak. The rest is the tipping.
+
+What the model leaves out
+    A real neuron’s spike has a shape, and its inputs have different strengths and locations on the cell. 
+    Integrate-and-fire deliberately ignores these, because the key lesson is the logic: collect,
+    forget a little, decide, reset.
+    That logic is enough to simulate networks of thousands of neurons and still capture much of their behaviour.
+*/
+const $ = (id) => document.getElementById(id);
+
+// Map simulated time and level to pixel positions in the SVG.
+const X0 = 220, PX_PER_MS = 430 / WINDOW_MS;
+const xOf = (t) => X0 + (t - (now - WINDOW_MS)) * PX_PER_MS;
+const yOf = (l) => 150 - l * 100;   // level 0 -> y 150, level 1 -> y 50
+
+function drop(list) {               // forget events older than the window
+  while (list.length && (Array.isArray(list[0]) ? list[0][0] : list[0]) < now - WINDOW_MS) {
+    list.shift();
+  }
+}
+
+function draw() {
+  drop(trace); drop(signalTimes); drop(spikeTimes);
+
+  $("trace").setAttribute("points",
+    trace.map(([t, l]) => xOf(t).toFixed(1) + "," + yOf(l).toFixed(1)).join(" "));
+
+  $("inputTicks").innerHTML = signalTimes
+    .map((t) => `<line x1="${xOf(t).toFixed(1)}" y1="185" x2="${xOf(t).toFixed(1)}" y2="211"/>`)
+    .join("");
+  $("spikeTicks").innerHTML = spikeTimes
+    .map((t) => `<line x1="${xOf(t).toFixed(1)}" y1="244" x2="${xOf(t).toFixed(1)}" y2="286"/>`)
+    .join("");
+
+  const h = Math.min(1, level) * 200;           // tube is 200 px tall
+  $("water").setAttribute("y", 260 - h);
+  $("water").setAttribute("height", h);
+  $("tube").setAttribute("stroke", flash > 0 ? "var(--flash)" : "var(--fg)");
+
+  $("count").textContent = "fired " + spikesSoFar + (spikesSoFar === 1 ? " time" : " times");
+  $("ratio").textContent = spikesSoFar > 0
+    ? "about " + (signalsSoFar / spikesSoFar).toFixed(1) + " signals per spike"
+    : "signals so far: " + signalsSoFar;
+}
+
+/* ---------- 5. THE ANIMATION LOOP ---------- */
+let lastFrame = performance.now();
+let owed = 0;                       // simulated ms we still owe the model
+
+function frame(timeNow) {
+  const dt = Math.min((timeNow - lastFrame) / 1000, 0.1);  // cap if the tab was hidden
+  lastFrame = timeNow;
+
+  owed += dt * SIM_MS_PER_SECOND;
+  while (owed >= 1) { tick(); owed -= 1; }
+  if (flash > 0) flash -= dt;
+
+  draw();
+  requestAnimationFrame(frame);
+}
+
+/* ---------- 6. THE CONTROLS ---------- */
+function readControls() {
+  rateHz = +$("rate").value;
+  tauMs = +$("tau").value;
+  $("rateText").textContent = rateHz + " /s";
+  $("tauText").textContent = tauMs + " ms";
+}
+$("rate").addEventListener("input", readControls);
+$("tau").addEventListener("input", readControls);
+document.querySelectorAll("button[data-rate]").forEach((b) => {
+  b.addEventListener("click", () => {
+    $("rate").value = b.dataset.rate;
+    $("tau").value = b.dataset.tau;
+    readControls();
+  });
+});
+
+readControls();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
